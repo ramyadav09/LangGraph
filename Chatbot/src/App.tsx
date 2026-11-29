@@ -450,49 +450,55 @@ function App() {
       let botCreated = false;
       let streamFinished = false;
 
+      const processLine = (line: string) => {
+        if (!line.startsWith("data: ")) return;
+        try {
+          const data = JSON.parse(line.slice(6));
+          if (data.done) {
+            streamFinished = true;
+            return;
+          }
+
+          if (data.token) {
+            if (!botCreated) {
+              botCreated = true;
+              setMessages((prev) => [
+                ...prev,
+                { id: botId, role: "bot", content: data.token },
+              ]);
+            } else {
+              setMessages((prev) =>
+                prev.map((m) =>
+                  (m as any).id === botId
+                    ? { ...m, content: m.content + data.token }
+                    : m,
+                ),
+              );
+            }
+          }
+        } catch (err) {
+          console.error("Stream parse error:", err);
+        }
+      };
+
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
+        if (done) {
+          if (buf.trim()) processLine(buf.trim());
+          break;
+        }
 
         buf += decoder.decode(value, { stream: true });
         const lines = buf.split("\n");
         buf = lines.pop() || "";
 
         for (const line of lines) {
-          if (!line.startsWith("data: ")) continue;
-          try {
-            const data = JSON.parse(line.slice(6));
-            if (data.done) {
-              streamFinished = true;
-              break;
-            }
-
-            if (data.token) {
-              if (!botCreated) {
-                botCreated = true;
-                setMessages((prev) => [
-                  ...prev,
-                  { id: botId, role: "bot", content: data.token },
-                ]);
-              } else {
-                setMessages((prev) =>
-                  prev.map((m) =>
-                    (m as any).id === botId
-                      ? { ...m, content: m.content + data.token }
-                      : m,
-                  ),
-                );
-              }
-            }
-          } catch (err) {
-            console.error("Stream parse error:", err);
-          }
+          processLine(line);
+          if (streamFinished) break;
         }
 
         if (streamFinished) {
-          try {
-            await reader.cancel();
-          } catch {}
+          reader.cancel().catch(() => {});
           break;
         }
       }

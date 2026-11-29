@@ -468,6 +468,31 @@ def _parse_text_function_call(text: str) -> dict | None:
     return None
 
 
+async def _invoke_llm_streamed(llm_with_tools, messages: list[BaseMessage], config: RunnableConfig) -> AIMessage:
+    """Stream LLM chunks and close as soon as finish_reason arrives to avoid proxy idle hangs."""
+    accumulated = None
+    stream = llm_with_tools.astream(messages, config=config)
+    try:
+        async for chunk in stream:
+            accumulated = chunk if accumulated is None else accumulated + chunk
+            meta = getattr(chunk, "response_metadata", None) or {}
+            if meta.get("finish_reason"):
+                break
+    finally:
+        await stream.aclose()
+
+    if accumulated is None:
+        return AIMessage(content="")
+    return AIMessage(
+        content=accumulated.content,
+        additional_kwargs=getattr(accumulated, "additional_kwargs", {}),
+        response_metadata=getattr(accumulated, "response_metadata", {}),
+        tool_calls=getattr(accumulated, "tool_calls", []),
+        usage_metadata=getattr(accumulated, "usage_metadata", None),
+        id=getattr(accumulated, "id", None),
+    )
+
+
 async def chat_node(state: ChatState, config: RunnableConfig):
     llm_with_tools = get_llm().bind_tools(TOOLS)
     thread_id = str((config or {}).get("configurable", {}).get("thread_id", "1"))
@@ -512,7 +537,7 @@ async def chat_node(state: ChatState, config: RunnableConfig):
             "No PDF is currently uploaded in this conversation."
         )
     messages = [SystemMessage(content=system_content), *state["messages"]]
-    response = await llm_with_tools.ainvoke(messages, config=config)
+    response = await _invoke_llm_streamed(llm_with_tools, messages, config)
     if not getattr(response, "tool_calls", None):
         parsed_call = _parse_text_function_call(_extract_text(response.content))
         if parsed_call:
@@ -750,7 +775,6 @@ async def chat(req: ChatRequest):
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache, no-transform",
-            "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },
     )
