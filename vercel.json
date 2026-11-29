@@ -39,6 +39,18 @@
       }
     },
     {
+      "source": "/documents",
+      "destination": {
+        "service": "app"
+      }
+    },
+    {
+      "source": "/documents/(.*)",
+      "destination": {
+        "service": "app"
+      }
+    },
+    {
       "source": "/health",
       "destination": {
         "service": "app"

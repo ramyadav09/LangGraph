@@ -1103,43 +1103,222 @@ body {
   width: 100%;
 }
 
+.conversation-docs-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  padding-bottom: 12px;
+  margin-bottom: 6px;
+}
+
+.attached-docs-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding-top: 2px;
+}
+
+.doc-card {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 28px 8px 8px;
+  background: #2f3033;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 14px;
+  color: var(--text-primary);
+  max-width: 260px;
+}
+
+.doc-card.uploading {
+  border-color: rgba(138, 180, 248, 0.35);
+}
+
+.doc-card-badge {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: #f43f5e;
+  color: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.doc-card-badge.uploading {
+  background: rgba(138, 180, 248, 0.2);
+  color: #8ab4f8;
+}
+
+.doc-card-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+
+.doc-card-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.doc-card-meta {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.doc-card-remove {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  background: rgba(0, 0, 0, 0.45);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+
+.doc-card-remove:hover {
+  background: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+}
+
+.doc-error-banner {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(234, 67, 53, 0.45);
+  background: rgba(234, 67, 53, 0.12);
+  color: #f28b82;
+  font-size: 12px;
+}
+
+.doc-error-icon {
+  flex-shrink: 0;
+}
+
+.doc-error-dismiss {
+  background: transparent;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  border-radius: 50%;
+}
+
+.doc-error-dismiss:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.spin-icon {
+  animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.composer-box.dragging {
+  border-color: #8ab4f8;
+  background: rgba(66, 133, 244, 0.08);
+  box-shadow: 0 0 0 2px rgba(66, 133, 244, 0.25);
+}
+
 .composer-box {
   display: flex;
-  align-items: flex-end;
-  background: var(--bg-surface);
-  border: 1px solid #333538;
-  border-radius: 24px;
-  padding: 10px 10px 10px 18px;
-  gap: 10px;
-  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.2);
+  flex-direction: column;
+  align-items: stretch;
+  background: #212224;
+  border: 1px solid #35373a;
+  border-radius: 26px;
+  padding: 12px 14px 10px 16px;
+  gap: 8px;
+  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.28);
   transition:
     border-color 0.2s,
-    box-shadow 0.2s;
+    box-shadow 0.2s,
+    background 0.2s;
 }
 
 .composer-box:focus-within {
-  border-color: #8ab4f8;
-  box-shadow:
-    0 0 0 2px rgba(66, 133, 244, 0.2),
-    0 4px 20px rgba(0, 0, 0, 0.3);
+  border-color: #4f5258;
+  box-shadow: 0 6px 26px rgba(0, 0, 0, 0.35);
 }
 
 .composer-textarea {
-  flex: 1;
+  width: 100%;
   background: transparent;
   border: none;
   outline: none;
   color: var(--text-primary);
   font-family: inherit;
-  font-size: 14px;
+  font-size: 15px;
   line-height: 1.5;
   resize: none;
   max-height: 180px;
-  padding: 5px 0;
+  padding: 2px 2px;
 }
 
 .composer-textarea::placeholder {
-  color: var(--text-muted);
+  color: var(--text-secondary);
+}
+
+.composer-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.attach-pdf-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.15s, color 0.15s;
+}
+
+.attach-pdf-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-primary);
+}
+
+.attach-pdf-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .composer-controls {

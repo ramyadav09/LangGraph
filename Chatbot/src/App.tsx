@@ -24,6 +24,9 @@ import {
   User,
   ArrowUp,
   ArrowUpRight,
+  FileText,
+  Loader2,
+  AlertCircle,
 } from "lucide-react";
 import "./App.css";
 
@@ -31,6 +34,12 @@ interface Message {
   id?: string;
   role: "user" | "bot";
   content: string;
+}
+
+interface UploadedDoc {
+  filename: string;
+  pages: number;
+  chunks: number;
 }
 
 interface Conversation {
@@ -226,9 +235,15 @@ function App() {
   const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(true); // desktop toggle
   const [searchQuery, setSearchQuery] = useState("");
   const [feedback, setFeedback] = useState<Record<number, "up" | "down">>({});
+  const [uploadedDocs, setUploadedDocs] = useState<UploadedDoc[]>([]);
+  const [isUploadingPdf, setIsUploadingPdf] = useState(false);
+  const [uploadingFileName, setUploadingFileName] = useState("");
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [isDraggingPdf, setIsDraggingPdf] = useState(false);
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const abortRef = useRef<AbortController | null>(null);
 
   // Auto scroll
@@ -261,12 +276,27 @@ function App() {
     };
   }, []);
 
+  const loadDocuments = async (id: string) => {
+    try {
+      const res = await fetch(`${API_BASE}/documents/${id}`);
+      if (res.ok) {
+        const data = await res.json();
+        setUploadedDocs(data.documents || []);
+      } else {
+        setUploadedDocs([]);
+      }
+    } catch {
+      setUploadedDocs([]);
+    }
+  };
+
   // Load chat history and restore selected thread on mount
   useEffect(() => {
     const init = async () => {
       await loadConversations();
       const hash = window.location.hash.slice(1);
       if (hash) {
+        loadDocuments(hash);
         try {
           const res = await fetch(`${API_BASE}/conversation/${hash}`);
           if (res.ok) {
@@ -302,6 +332,8 @@ function App() {
     setThreadId(id);
     window.location.hash = id;
     setSidebarOpen(false);
+    setUploadError(null);
+    loadDocuments(id);
     try {
       const res = await fetch(`${API_BASE}/conversation/${id}`);
       const data = await res.json();
@@ -322,6 +354,8 @@ function App() {
     window.location.hash = id;
     setMessages([]);
     setInput("");
+    setUploadedDocs([]);
+    setUploadError(null);
     setSidebarOpen(false);
     if (textareaRef.current) {
       textareaRef.current.style.height = "auto";
@@ -338,9 +372,61 @@ function App() {
         setThreadId(newId);
         window.location.hash = newId;
         setMessages([]);
+        setUploadedDocs([]);
+        setUploadError(null);
       }
     } catch (err) {
       console.error("Failed to delete conversation", err);
+    }
+  };
+
+  const handlePdfUpload = async (file: File) => {
+    if (!file.name.toLowerCase().endsWith(".pdf")) {
+      setUploadError("Please select a valid PDF file.");
+      return;
+    }
+    setUploadError(null);
+    setIsUploadingPdf(true);
+    setUploadingFileName(file.name);
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      formData.append("thread_id", threadId);
+
+      const res = await fetch(`${API_BASE}/documents/upload`, {
+        method: "POST",
+        body: formData,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || "Failed to upload PDF.");
+      }
+      setUploadedDocs(data.documents || []);
+    } catch (err: any) {
+      setUploadError(err?.message || "Failed to upload PDF.");
+    } finally {
+      setIsUploadingPdf(false);
+      setUploadingFileName("");
+      if (fileInputRef.current) {
+        fileInputRef.current.value = "";
+      }
+    }
+  };
+
+  const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      handlePdfUpload(file);
+    }
+  };
+
+  const handleClearDocuments = async () => {
+    try {
+      await fetch(`${API_BASE}/documents/${threadId}`, { method: "DELETE" });
+      setUploadedDocs([]);
+      setUploadError(null);
+    } catch (err) {
+      console.error("Failed to clear documents", err);
     }
   };
 
@@ -679,6 +765,37 @@ function App() {
           onTouchStart={handleDismissKeyboard}
         >
           <div className="messages-inner">
+            {uploadedDocs.length > 0 && (
+              <div className="conversation-docs-bar">
+                {uploadedDocs.map((doc, idx) => (
+                  <div key={`${doc.filename}-${idx}`} className="doc-card">
+                    <div className="doc-card-badge">
+                      <FileText size={18} />
+                    </div>
+                    <div className="doc-card-info">
+                      <span className="doc-card-name" title={doc.filename}>
+                        {doc.filename}
+                      </span>
+                      <span className="doc-card-meta">
+                        PDF · {doc.pages} {doc.pages === 1 ? "page" : "pages"}
+                      </span>
+                    </div>
+                    {idx === uploadedDocs.length - 1 && (
+                      <button
+                        type="button"
+                        className="doc-card-remove"
+                        onClick={handleClearDocuments}
+                        title="Remove uploaded PDFs"
+                        aria-label="Remove uploaded PDFs"
+                      >
+                        <X size={12} />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
             {messages.length === 0 && !isLoading && (
               <div className="welcome-section">
                 <div className="welcome-glow-icon">
@@ -689,8 +806,8 @@ function App() {
                   <span className="gradient-text">how can I help?</span>
                 </h1>
                 <p className="welcome-subtitle">
-                  Ask questions, debug code, brainstorm ideas, or summarize
-                  text.
+                  Ask questions, upload a PDF to chat with it, debug code, or
+                  summarize text.
                 </p>
 
                 {/* Starters Grid */}
@@ -846,12 +963,71 @@ function App() {
         {/* Input Bar */}
         <footer className="composer-footer">
           <div className="composer-container">
-            <div className="composer-box">
+            <div
+              className={`composer-box ${isDraggingPdf ? "dragging" : ""}`}
+              onDragOver={(e) => {
+                e.preventDefault();
+                setIsDraggingPdf(true);
+              }}
+              onDragLeave={() => setIsDraggingPdf(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setIsDraggingPdf(false);
+                const file = e.dataTransfer.files?.[0];
+                if (file) handlePdfUpload(file);
+              }}
+            >
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="application/pdf,.pdf"
+                onChange={handleFileInputChange}
+                style={{ display: "none" }}
+                aria-label="Upload PDF"
+              />
+
+              {(isUploadingPdf || uploadError) && (
+                <div className="attached-docs-bar">
+                  {isUploadingPdf && (
+                    <div className="doc-card uploading">
+                      <div className="doc-card-badge uploading">
+                        <Loader2 size={18} className="spin-icon" />
+                      </div>
+                      <div className="doc-card-info">
+                        <span className="doc-card-name">
+                          {uploadingFileName || "Uploading PDF"}
+                        </span>
+                        <span className="doc-card-meta">Indexing PDF...</span>
+                      </div>
+                    </div>
+                  )}
+
+                  {uploadError && (
+                    <div className="doc-error-banner">
+                      <AlertCircle size={14} className="doc-error-icon" />
+                      <span>{uploadError}</span>
+                      <button
+                        type="button"
+                        className="doc-error-dismiss"
+                        onClick={() => setUploadError(null)}
+                        aria-label="Dismiss error"
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
               <textarea
                 ref={textareaRef}
                 id="userInput"
                 className="composer-textarea"
-                placeholder="Ask anything or request help..."
+                placeholder={
+                  uploadedDocs.length > 0
+                    ? "Ask anything about your PDF..."
+                    : "Ask anything"
+                }
                 rows={1}
                 value={input}
                 onChange={handleInput}
@@ -863,29 +1039,46 @@ function App() {
                 }}
               />
 
-              <div className="composer-controls">
-                {isLoading ? (
-                  <button
-                    type="button"
-                    className="composer-action-btn stop-btn"
-                    onClick={stop}
-                    title="Stop generating"
-                    aria-label="Stop generation"
-                  >
-                    <Square size={14} fill="currentColor" />
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="composer-action-btn send-btn"
-                    onClick={handleSend}
-                    disabled={!input.trim()}
-                    title="Send message"
-                    aria-label="Send message"
-                  >
-                    <ArrowUp size={18} strokeWidth={2.5} />
-                  </button>
-                )}
+              <div className="composer-toolbar">
+                <button
+                  type="button"
+                  className="attach-pdf-btn"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={isUploadingPdf || isLoading}
+                  title="Attach PDF"
+                  aria-label="Attach PDF"
+                >
+                  {isUploadingPdf ? (
+                    <Loader2 size={18} className="spin-icon" />
+                  ) : (
+                    <Plus size={20} />
+                  )}
+                </button>
+
+                <div className="composer-controls">
+                  {isLoading ? (
+                    <button
+                      type="button"
+                      className="composer-action-btn stop-btn"
+                      onClick={stop}
+                      title="Stop generating"
+                      aria-label="Stop generation"
+                    >
+                      <Square size={14} fill="currentColor" />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="composer-action-btn send-btn"
+                      onClick={handleSend}
+                      disabled={!input.trim()}
+                      title="Send message"
+                      aria-label="Send message"
+                    >
+                      <ArrowUp size={18} strokeWidth={2.5} />
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
 

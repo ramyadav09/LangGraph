@@ -12,6 +12,7 @@ export default defineConfig(({ mode }) => {
       proxy: {
         '/chat': { target: backendTarget, changeOrigin: true },
         '/conversation': { target: backendTarget, changeOrigin: true },
+        '/documents': { target: backendTarget, changeOrigin: true },
       },
     },
   };

@@ -37,6 +37,7 @@ pnpm-debug.log*
 *.sqlite
 *.sqlite3
 Chatbot/*.db*
+Chatbot/node_modules
 
 # Local tooling and operating-system files
 .vscode/

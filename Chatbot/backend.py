@@ -2,38 +2,273 @@ import asyncio
 import json
 import os
 import re
+import shutil
+import tempfile
+import uuid
 from typing import Annotated, TypedDict
 
+import requests
 from dotenv import load_dotenv
-from langchain_openai import ChatOpenAI
-from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from langchain_community.document_loaders import PyPDFLoader
+from langchain_community.tools import DuckDuckGoSearchRun
+from langchain_community.vectorstores import FAISS
+from langchain_core.messages import (
+    AIMessage,
+    AIMessageChunk,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
+from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import tool
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_nvidia_ai_endpoints import NVIDIAEmbeddings
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-from psycopg_pool import AsyncConnectionPool
-from langgraph.graph import START, END, StateGraph
+from langgraph.graph import START, StateGraph
 from langgraph.graph.message import add_messages
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langgraph.prebuilt import ToolNode, tools_condition
+from psycopg_pool import AsyncConnectionPool
 from pydantic import BaseModel
 
 load_dotenv()
 
 
+@tool
+def web_search(query: str) -> str:
+    """Search the web for recent news, general knowledge, or current facts."""
+    try:
+        search = DuckDuckGoSearchRun()
+        return search.run(query)
+    except Exception as exc:
+        return f"Error running web search: {exc}"
+
+
+@tool
+def get_stock_price(ticker: str = "AAPL") -> dict | str:
+    """Fetch the latest stock quote for a ticker symbol (e.g., 'AAPL', 'MSFT')."""
+    api_key = os.getenv("API_NINJAS_KEY")
+    if not api_key:
+        return "Error: API_NINJAS_KEY is not configured in environment variables."
+
+    symbol = ticker.strip().upper()
+    api_url = f"https://api.api-ninjas.com/v1/stockprice?ticker={symbol}"
+    try:
+        response = requests.get(
+            api_url,
+            headers={"X-Api-Key": api_key},
+            timeout=10,
+        )
+        if response.status_code == requests.codes.ok:
+            return response.json()
+        return f"Error fetching stock price for {symbol}: HTTP {response.status_code} - {response.text}"
+    except requests.RequestException as exc:
+        return f"Error fetching stock price for {symbol}: {exc}"
+
+
+_TEXT_FUNCTION_CALL_RE = re.compile(r"^\s*function_call\s*(\{.*\})\s*$", re.DOTALL)
+_MAX_PDF_BYTES = 25 * 1024 * 1024
+_RAG_CACHE_DIR = os.path.join(tempfile.gettempdir(), "langgraph_chatbot_rag")
+_TEXT_SPLITTER = RecursiveCharacterTextSplitter(
+    chunk_size=1000,
+    chunk_overlap=200,
+    add_start_index=True,
+)
+THREAD_STORES: dict[str, dict] = {}
+
+
+def get_embeddings() -> NVIDIAEmbeddings:
+    if not os.getenv("NVIDIA_API_KEY"):
+        raise ValueError("NVIDIA_API_KEY is not configured in environment variables.")
+    return NVIDIAEmbeddings(
+        model="nvidia/nemotron-3.5-embed-1b",
+        truncate="END",
+    )
+
+
+def _safe_thread_key(thread_id: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_-]", "_", str(thread_id or "1"))
+
+
+def _thread_cache_dir(thread_id: str) -> str:
+    return os.path.join(_RAG_CACHE_DIR, _safe_thread_key(thread_id))
+
+
+def _save_thread_store(thread_id: str, store: dict) -> None:
+    try:
+        cache_dir = _thread_cache_dir(thread_id)
+        os.makedirs(cache_dir, exist_ok=True)
+        store["vector_store"].save_local(cache_dir)
+        with open(os.path.join(cache_dir, "documents.json"), "w", encoding="utf-8") as f:
+            json.dump(store["documents"], f)
+    except Exception as exc:
+        print(f"Warning: Failed to cache RAG store for thread {thread_id}: {exc}")
+
+
+def _get_thread_store(thread_id: str) -> dict | None:
+    tid = str(thread_id)
+    if tid in THREAD_STORES:
+        return THREAD_STORES[tid]
+
+    cache_dir = _thread_cache_dir(tid)
+    meta_path = os.path.join(cache_dir, "documents.json")
+    index_path = os.path.join(cache_dir, "index.faiss")
+    if os.path.exists(meta_path) and os.path.exists(index_path) and os.getenv("NVIDIA_API_KEY"):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                documents = json.load(f)
+            vector_store = FAISS.load_local(
+                cache_dir,
+                get_embeddings(),
+                allow_dangerous_deserialization=True,
+            )
+            THREAD_STORES[tid] = {"vector_store": vector_store, "documents": documents}
+            return THREAD_STORES[tid]
+        except Exception as exc:
+            print(f"Warning: Failed to load cached RAG store for thread {tid}: {exc}")
+    return None
+
+
+def _clear_thread_store(thread_id: str) -> None:
+    tid = str(thread_id)
+    THREAD_STORES.pop(tid, None)
+    cache_dir = _thread_cache_dir(tid)
+    if os.path.isdir(cache_dir):
+        shutil.rmtree(cache_dir, ignore_errors=True)
+
+
+def _index_pdf_sync(file_bytes: bytes, filename: str, thread_id: str) -> tuple[dict, list[dict]]:
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+            tmp.write(file_bytes)
+            tmp_path = tmp.name
+
+        loader = PyPDFLoader(tmp_path)
+        docs = loader.load()
+        chunks = _TEXT_SPLITTER.split_documents(docs)
+        if not chunks:
+            raise ValueError(
+                "No extractable text was found in this PDF. It may be scanned or image-only."
+            )
+
+        for chunk in chunks:
+            chunk.metadata["source"] = filename
+
+        embeddings = get_embeddings()
+        existing = _get_thread_store(thread_id)
+        if existing:
+            existing["vector_store"].add_documents(chunks)
+            store = existing
+        else:
+            vector_store = FAISS.from_documents(chunks, embeddings)
+            store = {"vector_store": vector_store, "documents": []}
+
+        doc_info = {
+            "filename": filename,
+            "pages": len(docs),
+            "chunks": len(chunks),
+        }
+        store["documents"].append(doc_info)
+        THREAD_STORES[str(thread_id)] = store
+        _save_thread_store(thread_id, store)
+        return doc_info, list(store["documents"])
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _retrieve_pdf_context(store: dict, query: str, k: int = 4) -> list[dict]:
+    """Retrieve the top-k matching chunks from a thread's FAISS vector store."""
+    retriever = store["vector_store"].as_retriever(
+        search_type="similarity",
+        search_kwargs={"k": k},
+    )
+    results = retriever.invoke(query)
+    return [
+        {
+            "content": doc.page_content,
+            "source": doc.metadata.get("source"),
+            "page": doc.metadata.get("page_label", doc.metadata.get("page")),
+        }
+        for doc in results
+    ]
+
+
+@tool
+def rag_tool(query: str, config: RunnableConfig) -> dict | str:
+    """Search and retrieve relevant excerpts from the PDF documents uploaded in this conversation.
+
+    USE THIS TOOL WHEN:
+    - A PDF has been uploaded and the user asks about its contents, details, procedures, numbers, or policies.
+    - You need to verify facts against uploaded source documents before answering.
+
+    DO NOT USE THIS TOOL WHEN:
+    - No PDF is uploaded in this conversation.
+    - The question is casual chat or general knowledge unrelated to uploaded documents.
+
+    Pass a clear, keyword-rich search query or standalone question.
+    """
+    thread_id = str((config or {}).get("configurable", {}).get("thread_id", "1"))
+    store = _get_thread_store(thread_id)
+    if not store:
+        return "No PDF has been uploaded in this conversation yet. Ask the user to upload a PDF first."
+
+    return {
+        "query": query,
+        "results": _retrieve_pdf_context(store, query, k=4),
+    }
+
+
+TOOLS = [rag_tool, web_search, get_stock_price]
+
+SYSTEM_PROMPT = (
+    "You are a helpful, accurate AI assistant with access to tools (like ChatGPT).\n"
+    "Guidelines:\n"
+    "- Use `rag_tool` whenever PDF document(s) are uploaded in this conversation and the user asks about their contents, details, or facts from them.\n"
+    "- Use `get_stock_price` for live stock prices and `web_search` for current events or web facts.\n"
+    "- Never guess or invent tool outputs. If a tool returns an error or no uploaded PDF exists, report it clearly instead of fabricating results.\n"
+    "- Keep responses clear, concise, and well-structured."
+)
+
+
+def _normalize_gemini_base_url(url: str | None) -> str | None:
+    if not url:
+        return None
+    cleaned = url.strip().rstrip("/")
+    for suffix in ("/v1beta/openai", "/v1/openai", "/openai"):
+        if cleaned.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)]
+            break
+    return cleaned or None
+
+
 def get_llm():
-    api_key = os.getenv("OPENAI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "dummy-api-key"
-    base_url = os.getenv("OPENAI_API_BASE") or os.getenv("GEMINI_BASE_URL")
-    model_name = os.getenv("GEMINI_MODEL") or os.getenv("OPENAI_MODEL") or "gemini-3.1-pro"
+    api_key = (
+        os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or "dummy-api-key"
+    )
+    base_url = _normalize_gemini_base_url(
+        os.getenv("GOOGLE_BASE_URL") or os.getenv("GEMINI_BASE_URL")
+    )
+    model_name = os.getenv("GEMINI_MODEL") or "gemini-3.6-flash"
 
     llm_kwargs = {
         "model": model_name,
-        "temperature": 0.7,
-        "api_key": api_key,
+        "google_api_key": api_key,
+        "streaming": True,
     }
     if base_url:
         llm_kwargs["base_url"] = base_url
 
-    return ChatOpenAI(**llm_kwargs)
+    return ChatGoogleGenerativeAI(**llm_kwargs)
 
 
 XML_TAGS = re.compile(
@@ -44,18 +279,100 @@ XML_TAGS = re.compile(
 )
 
 
+def _extract_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            part.get("text", "") if isinstance(part, dict) else str(part)
+            for part in content
+        )
+    return str(content) if content is not None else ""
+
+
 class ChatState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
 
 
-def chat_node(state: ChatState):
-    return {}
+def _parse_text_function_call(text: str) -> dict | None:
+    match = _TEXT_FUNCTION_CALL_RE.match(text or "")
+    if not match:
+        return None
+    try:
+        payload = json.loads(match.group(1))
+    except json.JSONDecodeError:
+        return None
+    name = payload.get("name")
+    args = payload.get("args")
+    if isinstance(name, str) and isinstance(args, dict):
+        return {
+            "name": name,
+            "args": args,
+            "id": f"call_{uuid.uuid4().hex[:8]}",
+        }
+    return None
 
+
+async def chat_node(state: ChatState, config: RunnableConfig):
+    llm_with_tools = get_llm().bind_tools(TOOLS)
+    thread_id = str((config or {}).get("configurable", {}).get("thread_id", "1"))
+    store = _get_thread_store(thread_id)
+    if store and store.get("documents"):
+        doc_summary = ", ".join(
+            f"{d['filename']} ({d['pages']} pages, {d['chunks']} chunks)"
+            for d in store["documents"]
+        )
+        system_content = (
+            f"{SYSTEM_PROMPT}\n\n"
+            f"Uploaded PDFs in this conversation: {doc_summary}"
+        )
+        last_human_query = next(
+            (
+                _extract_text(m.content)
+                for m in reversed(state["messages"])
+                if isinstance(m, HumanMessage)
+            ),
+            "",
+        ).strip()
+        if last_human_query and not isinstance(state["messages"][-1], ToolMessage):
+            try:
+                hits = await asyncio.to_thread(
+                    _retrieve_pdf_context, store, last_human_query, 4
+                )
+                if hits:
+                    excerpts = "\n\n".join(
+                        f"[{idx}] {hit.get('source', 'PDF')} (page {hit.get('page', '?')}):\n{hit['content']}"
+                        for idx, hit in enumerate(hits, start=1)
+                    )
+                    system_content += (
+                        "\n\nRelevant excerpts retrieved from the uploaded PDF(s) "
+                        "for the user's latest question (cite source/page when answering):\n\n"
+                        f"{excerpts}"
+                    )
+            except Exception as exc:
+                print(f"Warning: Failed automatic PDF retrieval for thread {thread_id}: {exc}")
+    else:
+        system_content = (
+            f"{SYSTEM_PROMPT}\n\n"
+            "No PDF is currently uploaded in this conversation."
+        )
+    messages = [SystemMessage(content=system_content), *state["messages"]]
+    response = await llm_with_tools.ainvoke(messages, config=config)
+    if not getattr(response, "tool_calls", None):
+        parsed_call = _parse_text_function_call(_extract_text(response.content))
+        if parsed_call:
+            return {"messages": [AIMessage(content="", tool_calls=[parsed_call])]}
+    return {"messages": [response]}
+
+
+tool_node = ToolNode(tools=TOOLS)
 
 graph = StateGraph(ChatState)
 graph.add_node("chat_node", chat_node)
+graph.add_node("tools", tool_node)
 graph.add_edge(START, "chat_node")
-graph.add_edge("chat_node", END)
+graph.add_conditional_edges("chat_node", tools_condition)
+graph.add_edge("tools", "chat_node")
 
 checkpointer: AsyncPostgresSaver = None
 chatbot = None
@@ -104,9 +421,61 @@ async def startup():
 def health():
     return {
         "status": "ok",
-        "has_openai_key": bool(os.getenv("OPENAI_API_KEY") or os.getenv("GOOGLE_API_KEY")),
+        "has_google_key": bool(
+            os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
+        ),
+        "has_nvidia_key": bool(os.getenv("NVIDIA_API_KEY")),
         "has_db_url": bool(os.getenv("NEON_DATABASE_URL")),
     }
+
+
+@app.post("/documents/upload")
+async def upload_pdf(
+    file: UploadFile = File(...),
+    thread_id: str = Form("1"),
+):
+    filename = os.path.basename(file.filename or "").strip()
+    if not filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only PDF files are supported.")
+
+    file_bytes = await file.read()
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded PDF file is empty.")
+    if len(file_bytes) > _MAX_PDF_BYTES:
+        raise HTTPException(status_code=400, detail="PDF file exceeds 25 MB limit.")
+    if not file_bytes.lstrip().startswith(b"%PDF-"):
+        raise HTTPException(status_code=400, detail="Invalid PDF file content.")
+
+    try:
+        doc_info, documents = await asyncio.to_thread(
+            _index_pdf_sync, file_bytes, filename, str(thread_id)
+        )
+        return {
+            "status": "ok",
+            "thread_id": str(thread_id),
+            "document": doc_info,
+            "documents": documents,
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        print(f"Error indexing PDF {filename} for thread {thread_id}: {exc}")
+        raise HTTPException(status_code=500, detail=f"Failed to index PDF: {exc}") from exc
+
+
+@app.get("/documents/{thread_id}")
+def list_documents(thread_id: str):
+    store = _get_thread_store(str(thread_id))
+    return {
+        "thread_id": str(thread_id),
+        "documents": list(store["documents"]) if store else [],
+    }
+
+
+@app.delete("/documents/{thread_id}")
+def delete_documents(thread_id: str):
+    _clear_thread_store(str(thread_id))
+    return {"status": "ok", "thread_id": str(thread_id), "documents": []}
 
 
 class ChatRequest(BaseModel):
@@ -142,15 +511,17 @@ def index():
 
 
 @app.post("/chat")
-async def chat(req: ChatRequest, background_tasks: BackgroundTasks):
-    api_key = os.getenv("OPENAI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+async def chat(req: ChatRequest):
+    api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
     if not api_key:
+
         async def err_stream():
-            yield f"data: {json.dumps({'token': '⚠️ Error: Neither OPENAI_API_KEY nor GOOGLE_API_KEY is configured in Vercel environment variables.'})}\n\n"
+            yield f"data: {json.dumps({'token': '⚠️ Error: Neither GOOGLE_API_KEY nor GEMINI_API_KEY is configured in Vercel environment variables.'})}\n\n"
             yield f"data: {json.dumps({'done': True})}\n\n"
+
         return StreamingResponse(err_stream(), media_type="text/event-stream")
 
-    llm = get_llm()
+    await ensure_initialized()
     config = {
         "configurable": {"thread_id": str(req.thread_id)},
         "run_name": f"chat-thread-{req.thread_id}",
@@ -159,35 +530,87 @@ async def chat(req: ChatRequest, background_tasks: BackgroundTasks):
             "user_message": req.message[:100],
         },
     }
-    history = await get_history(req.thread_id)
-
-    async def save_messages(user_msg: str, ai_msg: str):
-        try:
-            clean = XML_TAGS.sub("", ai_msg).strip()
-            async for _ in chatbot.astream(
-                {"messages": [HumanMessage(content=user_msg), AIMessage(content=clean)]},
-                config=config,
-            ):
-                pass
-        except Exception as e:
-            print(f"Error saving to checkpoint: {e}")
 
     async def stream():
-        full = ""
+        pending_prefix = ""
+        suppress_text_tool_call = False
+        active_node = None
         try:
-            async for chunk in llm.astream(history + [HumanMessage(content=req.message)]):
-                token = chunk.content
-                if token:
-                    full += token
-                    yield f"data: {json.dumps({'token': token})}\n\n"
+            async for msg_chunk, metadata in chatbot.astream(
+                {"messages": [HumanMessage(content=req.message)]},
+                config=config,
+                stream_mode="messages",
+            ):
+                node = metadata.get("langgraph_node")
+                if isinstance(msg_chunk, ToolMessage) or node != "chat_node":
+                    if isinstance(msg_chunk, ToolMessage):
+                        pending_prefix = ""
+                        suppress_text_tool_call = False
+                        active_node = None
+                    continue
+                if not isinstance(msg_chunk, (AIMessage, AIMessageChunk)):
+                    continue
+
+                if node != active_node:
+                    if pending_prefix and not suppress_text_tool_call:
+                        yield f"data: {json.dumps({'token': pending_prefix})}\n\n"
+                    active_node = node
+                    pending_prefix = ""
+                    suppress_text_tool_call = False
+
+                token = _extract_text(msg_chunk.content)
+                if not token:
+                    continue
+
+                if suppress_text_tool_call:
+                    continue
+                if pending_prefix is not None:
+                    pending_prefix += token
+                    stripped = pending_prefix.lstrip()
+                    if not stripped:
+                        continue
+                    if "function_call".startswith(stripped):
+                        continue
+                    if stripped.startswith("function_call"):
+                        suppress_text_tool_call = True
+                        pending_prefix = ""
+                        continue
+                    to_send = pending_prefix
+                    pending_prefix = None
+                    yield f"data: {json.dumps({'token': to_send})}\n\n"
+                    continue
+
+                yield f"data: {json.dumps({'token': token})}\n\n"
+
+            if pending_prefix and not suppress_text_tool_call:
+                yield f"data: {json.dumps({'token': pending_prefix})}\n\n"
         except Exception as e:
             print(f"Error streaming LLM tokens: {e}")
             yield f"data: {json.dumps({'token': f'\n\n⚠️ Error: {str(e)}'})}\n\n"
 
-        background_tasks.add_task(save_messages, req.message, full)
         yield f"data: {json.dumps({'done': True})}\n\n"
 
-    return StreamingResponse(stream(), media_type="text/event-stream")
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+def _visible_messages(msgs: list[BaseMessage]) -> list[dict]:
+    visible = []
+    for m in msgs:
+        if isinstance(m, HumanMessage):
+            visible.append({"role": "user", "content": _extract_text(m.content)})
+        elif isinstance(m, AIMessage):
+            text = XML_TAGS.sub("", _extract_text(m.content)).strip()
+            if text:
+                visible.append({"role": "assistant", "content": text})
+    return visible
 
 
 @app.get("/conversation")
@@ -209,19 +632,14 @@ async def list_conversations():
     for tid in thread_ids:
         try:
             tid_str = str(tid)
-            msgs = await get_history(tid_str)
+            msgs = _visible_messages(await get_history(tid_str))
             if not msgs:
                 continue
             first_user = next(
-                (
-                    m.content if isinstance(m.content, str) else str(m.content)
-                    for m in msgs
-                    if isinstance(m, HumanMessage)
-                ),
+                (m["content"] for m in msgs if m["role"] == "user"),
                 tid_str,
             )
-            last_content = msgs[-1].content if msgs else ""
-            last_msg = last_content if isinstance(last_content, str) else str(last_content)
+            last_msg = msgs[-1]["content"] if msgs else ""
             result.append(
                 {
                     "thread_id": tid_str,
@@ -240,33 +658,33 @@ async def list_conversations():
 @app.get("/conversation/{thread_id}")
 async def get_conversation(thread_id: str):
     await ensure_initialized()
-    msgs = await get_history(str(thread_id))
+    msgs = _visible_messages(await get_history(str(thread_id)))
     if not msgs:
         raise HTTPException(status_code=404, detail="Thread not found")
     return {
         "thread_id": str(thread_id),
-        "messages": [
-            {
-                "role": "user" if isinstance(m, HumanMessage) else "assistant",
-                "content": m.content if isinstance(m.content, str) else str(m.content),
-            }
-            for m in msgs
-        ],
+        "messages": msgs,
     }
 
 
 @app.delete("/conversation/{thread_id}")
 async def delete_conversation(thread_id: str):
     await ensure_initialized()
+    _clear_thread_store(str(thread_id))
     if not pool:
         return {"status": "ok", "deleted": str(thread_id)}
     try:
         async with pool.connection() as conn:
             async with conn.cursor() as cur:
-                await cur.execute("DELETE FROM checkpoints WHERE thread_id = %s", (str(thread_id),))
+                await cur.execute(
+                    "DELETE FROM checkpoints WHERE thread_id = %s", (str(thread_id),)
+                )
                 for table in ("checkpoint_blobs", "checkpoint_writes"):
                     try:
-                        await cur.execute(f"DELETE FROM {table} WHERE thread_id = %s", (str(thread_id),))
+                        await cur.execute(
+                            f"DELETE FROM {table} WHERE thread_id = %s",
+                            (str(thread_id),),
+                        )
                     except Exception:
                         pass
         return {"status": "ok", "deleted": str(thread_id)}
