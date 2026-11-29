@@ -690,6 +690,35 @@ def index():
     return FileResponse(os.path.join(os.path.dirname(__file__), "index.html"))
 
 
+_STREAM_WORDS_RE = re.compile(r"\S+\s*|\s+")
+
+
+def _split_stream_chunks(text: str, target_chars: int = 16) -> list[str]:
+    """Split large coalesced upstream chunks into token-sized SSE pieces."""
+    if len(text) <= target_chars:
+        return [text]
+    pieces: list[str] = []
+    current = ""
+    for part in _STREAM_WORDS_RE.findall(text):
+        if current and len(current) + len(part) > target_chars:
+            pieces.append(current)
+            current = part
+        else:
+            current += part
+    if current:
+        pieces.append(current)
+    return pieces or [text]
+
+
+async def _emit_sse_text(text: str):
+    pieces = _split_stream_chunks(text)
+    delay = 0.012 if len(pieces) > 1 else 0.0
+    for idx, piece in enumerate(pieces):
+        yield f"data: {json.dumps({'token': piece})}\n\n"
+        if delay and idx + 1 < len(pieces):
+            await asyncio.sleep(delay)
+
+
 @app.post("/chat")
 async def chat(req: ChatRequest):
     api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
@@ -733,7 +762,8 @@ async def chat(req: ChatRequest):
 
                 if node != active_node:
                     if pending_prefix and not suppress_text_tool_call:
-                        yield f"data: {json.dumps({'token': pending_prefix})}\n\n"
+                        async for event in _emit_sse_text(pending_prefix):
+                            yield event
                     active_node = node
                     pending_prefix = ""
                     suppress_text_tool_call = False
@@ -757,13 +787,16 @@ async def chat(req: ChatRequest):
                         continue
                     to_send = pending_prefix
                     pending_prefix = None
-                    yield f"data: {json.dumps({'token': to_send})}\n\n"
+                    async for event in _emit_sse_text(to_send):
+                        yield event
                     continue
 
-                yield f"data: {json.dumps({'token': token})}\n\n"
+                async for event in _emit_sse_text(token):
+                    yield event
 
             if pending_prefix and not suppress_text_tool_call:
-                yield f"data: {json.dumps({'token': pending_prefix})}\n\n"
+                async for event in _emit_sse_text(pending_prefix):
+                    yield event
         except Exception as e:
             print(f"Error streaming LLM tokens: {e}")
             yield f"data: {json.dumps({'token': f'\n\n⚠️ Error: {str(e)}'})}\n\n"
