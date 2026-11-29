@@ -1,0 +1,26 @@
+# Virtual environments, caches, and Node dependencies
+venv/
+.venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+node_modules/
+Chatbot/node_modules/
+
+# Local secrets and SQLite databases
+.env
+.env.*
+*.db
+*.db-shm
+*.db-wal
+Chatbot/*.db*
+
+# Notebooks, tutorial scripts, and sample files not needed by the deployed app
+*.ipynb
+0*.py
+1*.py
+4_*.py
+5_*.py
+6_*.py
+Maintenance.pdf
+api/

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 import os
 import re
 import shutil
@@ -8,14 +9,13 @@ import uuid
 from typing import Annotated, TypedDict
 
 import requests
+from ddgs import DDGS
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from langchain_community.document_loaders import PyPDFLoader
-from langchain_community.tools import DuckDuckGoSearchRun
-from langchain_community.vectorstores import FAISS
+from langchain_core.documents import Document
 from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
@@ -27,7 +27,6 @@ from langchain_core.messages import (
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain_nvidia_ai_endpoints import NVIDIAEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import START, StateGraph
@@ -35,6 +34,7 @@ from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode, tools_condition
 from psycopg_pool import AsyncConnectionPool
 from pydantic import BaseModel
+from pypdf import PdfReader
 
 load_dotenv()
 
@@ -43,8 +43,18 @@ load_dotenv()
 def web_search(query: str) -> str:
     """Search the web for recent news, general knowledge, or current facts."""
     try:
-        search = DuckDuckGoSearchRun()
-        return search.run(query)
+        with DDGS() as ddgs:
+            results = list(ddgs.text(query, max_results=5))
+        if not results:
+            return "No good DuckDuckGo Search Result was found."
+        snippets = [
+            f"{r.get('title', '').strip()}: {r.get('body', '').strip()}"
+            if r.get("title")
+            else r.get("body", "").strip()
+            for r in results
+            if r.get("body")
+        ]
+        return "\n\n".join(snippets) if snippets else "No good DuckDuckGo Search Result was found."
     except Exception as exc:
         return f"Error running web search: {exc}"
 
@@ -80,14 +90,151 @@ _TEXT_SPLITTER = RecursiveCharacterTextSplitter(
     add_start_index=True,
 )
 THREAD_STORES: dict[str, dict] = {}
+_EMBED_BATCH_SIZE = 50
 
 
-def get_embeddings() -> NVIDIAEmbeddings:
-    if not os.getenv("NVIDIA_API_KEY"):
+def _normalize_nvidia_base_url(url: str | None) -> str:
+    cleaned = (url or "https://integrate.api.nvidia.com/v1").strip().rstrip("/")
+    if not cleaned.endswith("/v1"):
+        cleaned = f"{cleaned}/v1"
+    return cleaned
+
+
+class _NvidiaEmbeddingsClient:
+    """Lightweight HTTP client for NVIDIA NIM embeddings without heavy SDK dependencies."""
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "nvidia/nemotron-3.5-embed-1b",
+        truncate: str = "END",
+        base_url: str | None = None,
+    ) -> None:
+        self.api_key = api_key
+        self.model = model
+        self.truncate = truncate
+        self.endpoint = f"{_normalize_nvidia_base_url(base_url)}/embeddings"
+
+    def _embed(self, texts: list[str], input_type: str) -> list[list[float]]:
+        response = requests.post(
+            self.endpoint,
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+            },
+            json={
+                "input": texts,
+                "model": self.model,
+                "encoding_format": "float",
+                "input_type": input_type,
+                "truncate": self.truncate,
+            },
+            timeout=60,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        data = payload.get("data", [])
+        if not isinstance(data, list):
+            raise ValueError(f"Unexpected embeddings response: {payload}")
+        sorted_items = sorted(data, key=lambda item: item.get("index", 0))
+        return [item["embedding"] for item in sorted_items]
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        vectors: list[list[float]] = []
+        for i in range(0, len(texts), _EMBED_BATCH_SIZE):
+            batch = texts[i : i + _EMBED_BATCH_SIZE]
+            vectors.extend(self._embed(batch, input_type="passage"))
+        return vectors
+
+    def embed_query(self, text: str) -> list[float]:
+        return self._embed([text], input_type="query")[0]
+
+
+def _vector_norm(vec: list[float]) -> float:
+    return math.sqrt(sum(x * x for x in vec))
+
+
+class _LightweightVectorStore:
+    """Pure-Python cosine-similarity vector store backed by JSON persistence."""
+
+    def __init__(self, entries: list[dict] | None = None) -> None:
+        self.entries: list[dict] = entries or []
+
+    def add_documents(
+        self, docs: list[Document], embeddings: _NvidiaEmbeddingsClient
+    ) -> None:
+        texts = [doc.page_content for doc in docs]
+        vectors = embeddings.embed_documents(texts)
+        for doc, vec in zip(docs, vectors):
+            self.entries.append(
+                {
+                    "content": doc.page_content,
+                    "source": doc.metadata.get("source"),
+                    "page": doc.metadata.get("page_label", doc.metadata.get("page")),
+                    "embedding": vec,
+                    "norm": _vector_norm(vec),
+                }
+            )
+
+    def similarity_search(
+        self, query: str, embeddings: _NvidiaEmbeddingsClient, k: int = 4
+    ) -> list[dict]:
+        if not self.entries:
+            return []
+        q_vec = embeddings.embed_query(query)
+        q_norm = _vector_norm(q_vec)
+        if q_norm == 0.0:
+            return [
+                {
+                    "content": entry["content"],
+                    "source": entry.get("source"),
+                    "page": entry.get("page"),
+                }
+                for entry in self.entries[:k]
+            ]
+
+        scored: list[tuple[float, dict]] = []
+        for entry in self.entries:
+            e_norm = entry.get("norm") or _vector_norm(entry["embedding"])
+            if e_norm == 0.0:
+                score = 0.0
+            else:
+                dot = sum(a * b for a, b in zip(q_vec, entry["embedding"]))
+                score = dot / (q_norm * e_norm)
+            scored.append((score, entry))
+
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return [
+            {
+                "content": entry["content"],
+                "source": entry.get("source"),
+                "page": entry.get("page"),
+            }
+            for _, entry in scored[:k]
+        ]
+
+    def save_local(self, cache_dir: str) -> None:
+        os.makedirs(cache_dir, exist_ok=True)
+        with open(os.path.join(cache_dir, "store.json"), "w", encoding="utf-8") as f:
+            json.dump(self.entries, f)
+
+    @classmethod
+    def load_local(cls, cache_dir: str) -> "_LightweightVectorStore":
+        with open(os.path.join(cache_dir, "store.json"), "r", encoding="utf-8") as f:
+            entries = json.load(f)
+        return cls(entries=entries)
+
+
+def get_embeddings() -> _NvidiaEmbeddingsClient:
+    api_key = os.getenv("NVIDIA_API_KEY")
+    if not api_key:
         raise ValueError("NVIDIA_API_KEY is not configured in environment variables.")
-    return NVIDIAEmbeddings(
+    return _NvidiaEmbeddingsClient(
+        api_key=api_key,
         model="nvidia/nemotron-3.5-embed-1b",
         truncate="END",
+        base_url=os.getenv("NVIDIA_BASE_URL"),
     )
 
 
@@ -117,16 +264,12 @@ def _get_thread_store(thread_id: str) -> dict | None:
 
     cache_dir = _thread_cache_dir(tid)
     meta_path = os.path.join(cache_dir, "documents.json")
-    index_path = os.path.join(cache_dir, "index.faiss")
-    if os.path.exists(meta_path) and os.path.exists(index_path) and os.getenv("NVIDIA_API_KEY"):
+    store_path = os.path.join(cache_dir, "store.json")
+    if os.path.exists(meta_path) and os.path.exists(store_path):
         try:
             with open(meta_path, "r", encoding="utf-8") as f:
                 documents = json.load(f)
-            vector_store = FAISS.load_local(
-                cache_dir,
-                get_embeddings(),
-                allow_dangerous_deserialization=True,
-            )
+            vector_store = _LightweightVectorStore.load_local(cache_dir)
             THREAD_STORES[tid] = {"vector_store": vector_store, "documents": documents}
             return THREAD_STORES[tid]
         except Exception as exc:
@@ -142,6 +285,30 @@ def _clear_thread_store(thread_id: str) -> None:
         shutil.rmtree(cache_dir, ignore_errors=True)
 
 
+def _load_pdf_documents(pdf_path: str, filename: str) -> list[Document]:
+    reader = PdfReader(pdf_path)
+    total_pages = len(reader.pages)
+    page_labels = getattr(reader, "page_labels", None) or []
+    docs: list[Document] = []
+    for idx, page in enumerate(reader.pages):
+        text = page.extract_text() or ""
+        page_label = (
+            page_labels[idx] if idx < len(page_labels) else str(idx + 1)
+        )
+        docs.append(
+            Document(
+                page_content=text,
+                metadata={
+                    "source": filename,
+                    "page": idx,
+                    "page_label": page_label,
+                    "total_pages": total_pages,
+                },
+            )
+        )
+    return docs
+
+
 def _index_pdf_sync(file_bytes: bytes, filename: str, thread_id: str) -> tuple[dict, list[dict]]:
     tmp_path = None
     try:
@@ -149,8 +316,7 @@ def _index_pdf_sync(file_bytes: bytes, filename: str, thread_id: str) -> tuple[d
             tmp.write(file_bytes)
             tmp_path = tmp.name
 
-        loader = PyPDFLoader(tmp_path)
-        docs = loader.load()
+        docs = _load_pdf_documents(tmp_path, filename)
         chunks = _TEXT_SPLITTER.split_documents(docs)
         if not chunks:
             raise ValueError(
@@ -163,10 +329,11 @@ def _index_pdf_sync(file_bytes: bytes, filename: str, thread_id: str) -> tuple[d
         embeddings = get_embeddings()
         existing = _get_thread_store(thread_id)
         if existing:
-            existing["vector_store"].add_documents(chunks)
+            existing["vector_store"].add_documents(chunks, embeddings)
             store = existing
         else:
-            vector_store = FAISS.from_documents(chunks, embeddings)
+            vector_store = _LightweightVectorStore()
+            vector_store.add_documents(chunks, embeddings)
             store = {"vector_store": vector_store, "documents": []}
 
         doc_info = {
@@ -187,20 +354,8 @@ def _index_pdf_sync(file_bytes: bytes, filename: str, thread_id: str) -> tuple[d
 
 
 def _retrieve_pdf_context(store: dict, query: str, k: int = 4) -> list[dict]:
-    """Retrieve the top-k matching chunks from a thread's FAISS vector store."""
-    retriever = store["vector_store"].as_retriever(
-        search_type="similarity",
-        search_kwargs={"k": k},
-    )
-    results = retriever.invoke(query)
-    return [
-        {
-            "content": doc.page_content,
-            "source": doc.metadata.get("source"),
-            "page": doc.metadata.get("page_label", doc.metadata.get("page")),
-        }
-        for doc in results
-    ]
+    """Retrieve the top-k matching chunks from a thread's vector store."""
+    return store["vector_store"].similarity_search(query, get_embeddings(), k=k)
 
 
 @tool
