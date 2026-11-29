@@ -17,10 +17,6 @@ import {
   PanelLeft,
   Search,
   MessageSquare,
-  Code2,
-  Lightbulb,
-  PenTool,
-  Compass,
   User,
   ArrowUp,
   ArrowUpRight,
@@ -108,37 +104,6 @@ function parseMessageContent(content: string): {
 
   return { cleanText: cleanText.trim(), elicitationGroup };
 }
-
-const STARTER_PROMPTS = [
-  {
-    icon: Lightbulb,
-    title: "Explain a concept",
-    description: "Explain quantum computing in simple terms with an analogy",
-    prompt:
-      "Explain quantum computing in simple terms using everyday analogies.",
-  },
-  {
-    icon: Code2,
-    title: "Code assistance",
-    description: "Write a Python script for asynchronous data fetching",
-    prompt:
-      "Write a clean Python script to fetch data asynchronously from an API and save to a JSON file.",
-  },
-  {
-    icon: PenTool,
-    title: "Draft a message",
-    description: "Compose a professional project proposal email",
-    prompt:
-      "Draft a concise, professional email proposing a new AI automation project to my team lead.",
-  },
-  {
-    icon: Compass,
-    title: "Compare & Analyze",
-    description: "Compare LangGraph with AutoGen & CrewAI",
-    prompt:
-      "Compare LangGraph with AutoGen and CrewAI: what are their key strengths and recommended use cases?",
-  },
-];
 
 // Helper to copy text to clipboard
 async function copyToClipboard(text: string): Promise<boolean> {
@@ -809,30 +774,6 @@ function App() {
                   Ask questions, upload a PDF to chat with it, debug code, or
                   summarize text.
                 </p>
-
-                {/* Starters Grid */}
-                <div className="starters-grid">
-                  {STARTER_PROMPTS.map((item, idx) => {
-                    const Icon = item.icon;
-                    return (
-                      <button
-                        key={idx}
-                        className="starter-card"
-                        onClick={() => executeSend(item.prompt)}
-                      >
-                        <div className="starter-icon-wrap">
-                          <Icon size={18} />
-                        </div>
-                        <div className="starter-content">
-                          <span className="starter-title">{item.title}</span>
-                          <span className="starter-desc">
-                            {item.description}
-                          </span>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
               </div>
             )}
 
